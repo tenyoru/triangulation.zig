@@ -1,6 +1,7 @@
 const std = @import("std");
 const earcut = @import("earcut").earcut;
 const deviation = @import("earcut").deviation;
+const refine = @import("earcut").refine;
 
 test "indices-2d" {
     const pts = [_]f64{ 10, 0, 0, 50, 60, 60, 70, 10 };
@@ -93,3 +94,20 @@ test "block-index-collinear" {
     }
 }
 
+// A sliver fan whose earcut diagonals are non-Delaunay: refine() must actually
+// flip edges (indices change) while preserving the covered region and triangle count.
+test "refine-flips-slivers" {
+    const allocator = std.testing.allocator;
+    const pts = [_]f64{ 0, 0, 10, 0, 10, 1, 6, 1, 3, 1, 0, 1 };
+
+    const indices = try earcut(allocator, &pts, null, 2);
+    defer allocator.free(indices);
+    const before = try allocator.dupe(u32, indices);
+    defer allocator.free(before);
+
+    try refine(allocator, indices, &pts, 2);
+
+    try std.testing.expectEqual(before.len, indices.len);
+    try std.testing.expect(deviation(&pts, null, 2, indices) < 1e-9);
+    try std.testing.expect(!std.mem.eql(u32, before, indices)); // at least one flip happened
+}

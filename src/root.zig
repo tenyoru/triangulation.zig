@@ -15,7 +15,6 @@ const Node = struct {
     steiner: bool = false,
 };
 
-
 /// Triangulate a polygon given as a flat array of vertex coordinates.
 /// `data` is a flat `[]const f64` of `[x, y, x, y, ...]` pairs.
 /// `hole_indices` is a slice of vertex-index offsets where each hole starts, or null.
@@ -143,7 +142,7 @@ pub fn deviation(
         const c = triangles[i + 2] * dim;
         triangles_area += @abs(
             (data[a] - data[c]) * (data[b + 1] - data[a + 1]) -
-            (data[a] - data[b]) * (data[c + 1] - data[a + 1]),
+                (data[a] - data[b]) * (data[c + 1] - data[a + 1]),
         );
     }
 
@@ -151,6 +150,170 @@ pub fn deviation(
     return @abs((triangles_area - polygon_area) / polygon_area);
 }
 
+/// Refine a triangulation toward a Delaunay one by flipping non-Delaunay edges,
+/// improving triangle quality (fewer slivers) without changing the covered region.
+/// `triangles` is the output of `earcut` and is mutated in place; `coords` and
+/// `dim` must match the values passed to that `earcut` call.
+pub fn refine(
+    allocator: std.mem.Allocator,
+    triangles: []u32,
+    coords: []const f64,
+    dim: u32,
+) !void {
+    const t = triangles;
+    const n = t.len;
+    if (n < 6) return;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var size: usize = 1;
+    while (size < n * 4) size <<= 1;
+    const h_mask: u32 = @intCast(size - 1);
+
+    const edge_stack = try a.alloc(usize, n);
+    const he = try a.alloc(isize, n);
+    const edge_stamp = try a.alloc(u8, n);
+    const h_table = try a.alloc(isize, size);
+    const h_stamp = try a.alloc(u32, size);
+    @memset(he, -1);
+    @memset(edge_stamp, 0);
+    @memset(h_stamp, 0);
+    const gen: u32 = 1;
+
+    // Match up shared edges via a linear-probing hash of the (lo, hi) vertex pair.
+    var top: usize = 0;
+    var e: usize = 0;
+    while (e < n) : (e += 1) {
+        const va = t[e];
+        const vb = t[next_he(e)];
+        const lo = @min(va, vb);
+        const hi = @max(va, vb);
+        var h: u32 = ((lo *% 0x9e3779b1) ^ (hi *% 0x85ebca6b)) & h_mask;
+        while (h_stamp[h] == gen) {
+            const s = h_table[h];
+            if (s != -1) {
+                const su: usize = @intCast(s);
+                const sa = t[su];
+                const sb = t[next_he(su)];
+                if ((sa == lo and sb == hi) or (sa == hi and sb == lo)) {
+                    he[e] = @intCast(su);
+                    he[su] = @intCast(e);
+                    h_table[h] = -1;
+                    edge_stamp[su] = 1;
+                    edge_stack[top] = su;
+                    top += 1;
+                    break;
+                }
+            }
+            h = (h + 1) & h_mask;
+        }
+        if (h_stamp[h] != gen) {
+            h_table[h] = @intCast(e);
+            h_stamp[h] = gen;
+        }
+    }
+
+    // Lawson flipping: pop candidate edges and flip any that are illegal.
+    while (top > 0) {
+        top -= 1;
+        const ai = edge_stack[top];
+        edge_stamp[ai] = 0;
+        const bi_s = he[ai];
+        if (bi_s == -1) continue;
+        const bi: usize = @intCast(bi_s);
+
+        const a0 = ai - ai % 3;
+        const b0 = bi - bi % 3;
+        const ar = a0 + (ai + 2) % 3;
+        const al = a0 + (ai + 1) % 3;
+        const bl = b0 + (bi + 2) % 3;
+        const br = b0 + (bi + 1) % 3;
+        const p0 = t[ar];
+        const pr = t[ai];
+        const pl = t[al];
+        const p1 = t[bl];
+
+        const x0 = coords[@as(usize, p0) * dim];
+        const y0 = coords[@as(usize, p0) * dim + 1];
+        const xr = coords[@as(usize, pr) * dim];
+        const yr = coords[@as(usize, pr) * dim + 1];
+        const xl = coords[@as(usize, pl) * dim];
+        const yl = coords[@as(usize, pl) * dim + 1];
+        const x1 = coords[@as(usize, p1) * dim];
+        const y1 = coords[@as(usize, p1) * dim + 1];
+
+        if (!in_circle(x0, y0, xr, yr, xl, yl, x1, y1) and
+            orient(x0, y0, xr, yr, x1, y1) > 0 and orient(x0, y0, x1, y1, xl, yl) > 0)
+        {
+            t[ai] = p1;
+            t[bi] = p0;
+            const hbl = he[bl];
+            const har = he[ar];
+            he[ai] = hbl;
+            if (hbl != -1) he[@intCast(hbl)] = @intCast(ai);
+            he[bi] = har;
+            if (har != -1) he[@intCast(har)] = @intCast(bi);
+            he[ar] = @intCast(bl);
+            he[bl] = @intCast(ar);
+
+            if (hbl != -1 and edge_stamp[ai] == 0) {
+                edge_stamp[ai] = 1;
+                edge_stack[top] = ai;
+                top += 1;
+            }
+            if (har != -1 and edge_stamp[bi] == 0) {
+                edge_stamp[bi] = 1;
+                edge_stack[top] = bi;
+                top += 1;
+            }
+            if (he[al] != -1 and edge_stamp[al] == 0) {
+                edge_stamp[al] = 1;
+                edge_stack[top] = al;
+                top += 1;
+            }
+            if (he[br] != -1 and edge_stamp[br] == 0) {
+                edge_stamp[br] = 1;
+                edge_stack[top] = br;
+                top += 1;
+            }
+        }
+    }
+}
+
+fn next_he(e: usize) usize {
+    return e - e % 3 + (e + 1) % 3;
+}
+
+fn orient(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) f64 {
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+fn in_circle(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    cx: f64,
+    cy: f64,
+    px: f64,
+    py: f64,
+) bool {
+    const dx = ax - px;
+    const dy = ay - py;
+    const ex = bx - px;
+    const ey = by - py;
+    const fx = cx - px;
+    const fy = cy - py;
+    const ap = dx * dx + dy * dy;
+    const bp = ex * ex + ey * ey;
+    const cp = fx * fx + fy * fy;
+    const s = ap + bp + cp;
+    // Shewchuk-style roundoff bound: within 1e-13 * s*s is treated as a cocircular
+    // tie, guaranteeing every executed flip is illegal in exact arithmetic (termination).
+    return dx * (ey * cp - bp * fy) - dy * (ex * cp - bp * fx) + ap * (ex * fy - ey * fx) <= 1e-13 * s * s;
+}
 
 fn linked_list(
     allocator: std.mem.Allocator,
@@ -726,7 +889,6 @@ fn split_polygon(allocator: std.mem.Allocator, a: *Node, b: *Node) !*Node {
     return b2;
 }
 
-
 fn insert_node(allocator: std.mem.Allocator, i: u32, x: f64, y: f64, last: ?*Node) !*Node {
     const p = try create_node(allocator, i, x, y);
 
@@ -801,4 +963,3 @@ fn signed_area(data: []const f64, start: u32, end: u32, dim: u32) f64 {
 
     return sum;
 }
-
